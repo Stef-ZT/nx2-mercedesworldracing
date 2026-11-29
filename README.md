@@ -9,7 +9,7 @@ The game's Windows program is translated to native Switch code (static recompila
 for Windows, Direct3D 8 (drawn with Vulkan), DirectSound and DirectInput.
 
 **You need your own copy of the game. This project contains no game files, and the game is not part of any release.**
-You build `mwr.nro` from your own `mbwr_pc.exe`. GitHub can do that for you in the browser: nothing to install.
+Download the precompiled `mwr.nro` that matches your own `mbwr_pc.exe` from the release links below. You do not need to compile anything.
 
 **Status:** 0.1.0 (beta). Career races, menus, profiles, saving and car colours work at 60 fps (1.1.6 and 1.1.7
 tested on a Switch 2). See [Known issues](#known-issues).
@@ -38,7 +38,7 @@ Rename the downloaded file to `mwr.nro` before copying it to your SD card.
 
 1. On the SD card, make the folder `switch/mwr/`.
 2. Copy everything from your installed game folder (the one with `mbwr_pc.exe`) into it, and `mwr.nro` next to it.
-   It must be the same `mbwr_pc.exe` you built `mwr.nro` from.
+   The `mwr.nro` and `mbwr_pc.exe` must be matching versions.
 3. You should end up with:
 
    ```
