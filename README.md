@@ -3,19 +3,20 @@
 <img src="port/switch2/mwr/res/icon.jpg" width="128" alt="icon">
 
 Mercedes-Benz World Racing (Synetic, 2003, PC) running on the Nintendo Switch 2 as homebrew: 16:9, 60 fps,
-controller, sound, music and videos.
+controller support, sound, music and videos.
 
 The game's Windows program is translated to native Switch code (static recompilation). A platform layer stands in
 for Windows, Direct3D 8 (drawn with Vulkan), DirectSound and DirectInput.
 
-**You need your own copy of the game. This project contains none of the game's data files.** For the NRO to work, you
-are responsible for providing the proper `mbwr_pc.exe` (see below) and the game's files from your own installation.
-Download the precompiled `mwr.nro` that matches your own `mbwr_pc.exe` from the release links below. You do not need to compile anything.
+**Status:** 0.1.0 (beta). Career races, menus, profiles, saving and car colours work at 60 fps. Versions 1.1.6 and
+1.1.7 tested on a Switch 2. See [Known issues](#known-issues).
 
-**Status:** 0.1.0 (beta). Career races, menus, profiles, saving and car colours work at 60 fps (1.1.6 and 1.1.7
-tested on a Switch 2). See [Known issues](#known-issues).
+You need your own copy of the game. This project contains none of the game's data files. For the NRO to work, you are
+responsible for providing the proper `mbwr_pc.exe` and the game's files from your own installation.
 
-## What you need
+## Setup
+
+### What you need
 
 - A Switch 2 that can run homebrew (hbmenu through kaiHEN).
 - About 1.5 GB free on the SD card.
@@ -27,23 +28,16 @@ tested on a Switch 2). See [Known issues](#known-issues).
   | 1.1.6 (no-CD) | 1,425,408 bytes | `84675509688c95dac83e9fded4cbe07f57f6372125436c646d308c9b801f20b8` |
 
   Other versions are not tested. Copy-protected exes do not work. The `mbwr_pc_MX.exe` next to it is not needed.
-- The precompiled NRO matching your game version:
-  - [`mwr-1.1.7.nro` — for `mbwr_pc.exe` 1.1.7](https://github.com/Stef-ZT/nx2-mercedesworldracing/releases/download/v0.1.0/mwr-1.1.7.nro)
-  - [`mwr-1.1.6.nro` — for `mbwr_pc.exe` 1.1.6](https://github.com/Stef-ZT/nx2-mercedesworldracing/releases/download/v0.1.0/mwr-1.1.6.nro)
+- The NRO for your exe version from a [release](../../releases): `mwr-1.1.7.nro` or `mwr-1.1.6.nro`.
 
-## Step 1: download the matching NRO
-
-Download the NRO for the version of `mbwr_pc.exe` you own. The 1.1.7 NRO is for the Computer Bild Spiele edition;
-the 1.1.6 NRO is for the no-CD edition. Do not mix the NRO and game files from different versions.
-Rename the downloaded file to `mwr.nro` before copying it to your SD card.
+### Install
 
 1. On the SD card, make the folder `switch/mwr/`.
-2. Copy everything from your installed game folder (the one with `mbwr_pc.exe`) into it, and `mwr.nro` next to it.
-   The `mwr.nro` and `mbwr_pc.exe` must be matching versions.
+2. Copy everything from your installed game folder (the one with `mbwr_pc.exe`) into it, and put the NRO next to it.
 3. You should end up with:
 
    ```
-   sdmc:/switch/mwr/mwr.nro
+   sdmc:/switch/mwr/mwr-1.1.7.nro      (or mwr-1.1.6.nro)
    sdmc:/switch/mwr/mbwr_pc.exe
    sdmc:/switch/mwr/Autos/
    sdmc:/switch/mwr/FrontEnd/
@@ -51,9 +45,10 @@ Rename the downloaded file to `mwr.nro` before copying it to your SD card.
    ... (the rest of the game's folders)
    ```
 
-If something is missing or the exe does not match, the app says so on screen at start.
+The NRO and `mbwr_pc.exe` must be the same version. If something is missing or the exe does not match, the app says so
+on screen at start. The game files must be in `switch/mwr/`; the NRO's file name does not matter.
 
-## Run
+### Run
 
 Start hbmenu through kaiHEN with title takeover (hold R while starting a game), then pick **World Racing
 (recompiled)**. *Quit* in the game's main menu ends the app and returns to the HOME menu.
@@ -72,50 +67,49 @@ Start hbmenu through kaiHEN with title takeover (hold R while starting a game), 
 | + | | pause menu |
 | L3 + R3 | on-screen keyboard (profile name) | |
 
-Settings are in `sdmc:/switch/mwr/mwr_settings.ini` (made at the first start):
+### Settings
+
+`sdmc:/switch/mwr/mwr_settings.ini` is created at the first start:
 
 - `resolution=1080` or `720` (720 = less GPU work)
 - `hud_scale=2` (size of speedometer, map and lap times; 1 = as on a PC)
-- `view_range=30` (how far the game draws when its View distance option is *high*: 15 = as on a PC, 30 = double, the default)
+- `view_range=30` (how far the game draws when its View distance option is *high*: 15 = as on a PC, 30 = double,
+  the default)
 
-The game's own options (view distance, sound, controls) work as on the PC. `sdmc:/switch/mwr/mwr.log` has the log
-of the last run. To update, replace only `mwr.nro` with a newer precompiled release matching your `mbwr_pc.exe` version; your profiles and saves stay.
+The game's own options (view distance, sound, controls) work as on the PC. To update, replace only the NRO with the
+one for your exe version from a newer release; your profiles and saves stay.
+
+If something goes wrong, `sdmc:/switch/mwr/mwr.log` has the log of the last run.
 
 ## Known issues
 
-- Split-screen multiplayer is untested (two controllers); online and LAN play are not supported.
+- Split-screen multiplayer (two controllers) is untested.
+- Online and LAN play are not supported.
 - Only the two exe versions above are tested.
 
-## Optional: building from source (for developers)
+## Building from source
 
-Building is not required to use the released NRO files. Developers who want to build from source can, with Docker installed, put `mbwr_pc.exe` into `exe/` and run `./build.sh` (Linux, macOS, WSL) or double-click
-`build.bat` (Windows, Docker Desktop). The result is `output/mwr.nro`. The build uses only public tools (`Dockerfile`):
-devkitPro's devkitA64, the ounce devkit for the Switch 2 (libounce, OunceVK), and vkd3d.
+Needs Docker. Put `mbwr_pc.exe` into `exe/` and run `./build.sh` (Linux, macOS, WSL) or double-click `build.bat`
+(Windows, Docker Desktop). The result is `output/mwr.nro`. The build uses only public tools (`Dockerfile`):
+devkitPro's devkitA64, the ounce devkit for the Switch 2 (libounce, OunceVK) and vkd3d.
 
 How it works: `tools/mwr/discover.py` finds the program's functions, `tools/recomp.py` translates them to C++,
 `port/` holds the platform layer and the Vulkan renderer, and `port/switch2/mwr/` the Switch side.
 
 ## Credits
 
-Made by Stef-ZT with Claude Code.
-
-Built on:
-
+- Made by Stef-ZT with [Claude Code](https://claude.com/claude-code) (Anthropic).
 - The static recompiler and the base of the platform layer: SgtMetz and contributors (MIT, see
   `LICENSE-recompiler-MIT`).
-- [vkd3d](https://gitlab.winehq.org/wine/vkd3d) (Direct3D shaders to SPIR-V, LGPL-2.1), patched in
-  `third_party/vkd3d-1.19-mwr.patch`.
-- [TLSF](https://github.com/mattconte/tlsf) memory allocator (BSD).
-- [devkitPro](https://devkitpro.org), libnx, and the ounce devkit (libounce, OunceVK, libkaihen).
-- FFmpeg, libvorbis and mpg123 (from devkitPro's portlibs) for videos, music and sound.
+- [ounce-devkit](https://pkg.ouncebrew.org): kaiHEN, libounce and OunceVK, on top of devkitPro and libnx.
+- [vkd3d](https://gitlab.winehq.org/wine/vkd3d) for Direct3D shaders (patched in `third_party/vkd3d-1.19-mwr.patch`),
+  [TLSF](https://github.com/mattconte/tlsf) for memory, and FFmpeg, libvorbis and mpg123 for videos, music and
+  sound. Full list in [THIRD_PARTY.md](THIRD_PARTY.md).
 
-Licenses of the libraries in a built `mwr.nro`: [THIRD_PARTY.md](THIRD_PARTY.md).
-
-Mercedes-Benz World Racing is © Synetic GmbH and its publishers. Mercedes-Benz is a trademark of Mercedes-Benz Group AG.
-This project is not affiliated with or endorsed by them.
+Mercedes-Benz World Racing belongs to Synetic GmbH and its publishers. Mercedes-Benz is a trademark of Mercedes-Benz
+Group AG. This project is not affiliated with or endorsed by them.
 
 ## License
 
-GPL-3.0 (see `LICENSE` and `NOTICE`). The licence covers this project's own code only. It grants no rights in the
-game, its program or its data, or in anything generated from them (such as the translated code in `out/` and the
-built `mwr.nro`).
+[GPL-3.0](LICENSE) (see also [NOTICE](NOTICE)), for this project's own code only. It grants nothing in the game, its
+program or its files, or in anything generated from them.
