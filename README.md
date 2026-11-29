@@ -26,27 +26,15 @@ tested on a Switch 2). See [Known issues](#known-issues).
   | 1.1.6 (no-CD) | 1,425,408 bytes | `84675509688c95dac83e9fded4cbe07f57f6372125436c646d308c9b801f20b8` |
 
   Other versions are not tested. Copy-protected exes do not work. The `mbwr_pc_MX.exe` next to it is not needed.
-- A free GitHub account (for building in the browser).
+- The precompiled NRO matching your game version:
+  - [`mwr-1.1.7.nro` — for `mbwr_pc.exe` 1.1.7](https://github.com/Stef-ZT/nx2-mercedesworldracing/releases/download/v0.1.0/mwr-1.1.7.nro)
+  - [`mwr-1.1.6.nro` — for `mbwr_pc.exe` 1.1.6](https://github.com/Stef-ZT/nx2-mercedesworldracing/releases/download/v0.1.0/mwr-1.1.6.nro)
 
-## Step 1: build mwr.nro (in the browser)
+## Step 1: download the matching NRO
 
-1. At the top of this page, click **Use this template → Create a new repository**. Pick a name, choose
-   **Private**, and click **Create repository**.
-2. In your new repository, open the `exe` folder, click **Add file → Upload files**, drop your `mbwr_pc.exe` in and
-   click **Commit changes**. This starts the build.
-3. Open the **Actions** tab. The build **Build mwr.nro** takes about an hour. When it has a green tick, click it
-   and download **mwr-nro** under *Artifacts*.
-4. Unzip the download: inside is `mwr.nro`.
-
-Your exe stays in your own private repository; nobody else can see it. If the build does not start by itself:
-**Actions → Build mwr.nro → Run workflow**. If the Actions tab asks you to enable workflows, enable them.
-The download needs you to be logged in to GitHub. Building uses about an hour of the free monthly Actions minutes
-of a private repository (2,000 on a free account).
-
-To get a newer version later, make a new copy with **Use this template** and upload your exe again (copies don't
-update by themselves).
-
-## Step 2: copy to the SD card
+Download the NRO for the version of `mbwr_pc.exe` you own. The 1.1.7 NRO is for the Computer Bild Spiele edition;
+the 1.1.6 NRO is for the no-CD edition. Do not mix the NRO and game files from different versions.
+Rename the downloaded file to `mwr.nro` before copying it to your SD card.
 
 1. On the SD card, make the folder `switch/mwr/`.
 2. Copy everything from your installed game folder (the one with `mbwr_pc.exe`) into it, and `mwr.nro` next to it.
@@ -90,16 +78,16 @@ Settings are in `sdmc:/switch/mwr/mwr_settings.ini` (made at the first start):
 - `view_range=30` (how far the game draws when its View distance option is *high*: 15 = as on a PC, 30 = double, the default)
 
 The game's own options (view distance, sound, controls) work as on the PC. `sdmc:/switch/mwr/mwr.log` has the log
-of the last run. To update, replace only `mwr.nro` (built again from the same exe); your profiles and saves stay.
+of the last run. To update, replace only `mwr.nro` with a newer precompiled release matching your `mbwr_pc.exe` version; your profiles and saves stay.
 
 ## Known issues
 
 - Split-screen multiplayer is untested (two controllers); online and LAN play are not supported.
 - Only the two exe versions above are tested.
 
-## Building on your own computer
+## Optional: building from source (for developers)
 
-With Docker installed, put `mbwr_pc.exe` into `exe/` and run `./build.sh` (Linux, macOS, WSL) or double-click
+Building is not required to use the released NRO files. Developers who want to build from source can, with Docker installed, put `mbwr_pc.exe` into `exe/` and run `./build.sh` (Linux, macOS, WSL) or double-click
 `build.bat` (Windows, Docker Desktop). The result is `output/mwr.nro`. The build uses only public tools (`Dockerfile`):
 devkitPro's devkitA64, the ounce devkit for the Switch 2 (libounce, OunceVK), and vkd3d.
 
