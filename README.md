@@ -8,7 +8,8 @@ controller, sound, music and videos.
 The game's Windows program is translated to native Switch code (static recompilation). A platform layer stands in
 for Windows, Direct3D 8 (drawn with Vulkan), DirectSound and DirectInput.
 
-**You need your own copy of the game. This project contains no game files, and the game is not part of any release.**
+**You need your own copy of the game. This project contains none of the game's data files.** The release NROs contain
+the game's program code, translated from `mbwr_pc.exe`; the game's data is read from your own installation.
 Download the precompiled `mwr.nro` that matches your own `mbwr_pc.exe` from the release links below. You do not need to compile anything.
 
 **Status:** 0.1.0 (beta). Career races, menus, profiles, saving and car colours work at 60 fps (1.1.6 and 1.1.7
@@ -116,5 +117,5 @@ This project is not affiliated with or endorsed by them.
 ## License
 
 GPL-3.0 (see `LICENSE` and `NOTICE`). The licence covers this project's own code only. It grants no rights in the
-game, its program or its data, or in anything generated from them (such as the translated code in `out/` and the
-built `mwr.nro`).
+game, its program or its data, or in anything generated from them (such as the translated code in `out/`, the
+released NROs and a built `mwr.nro`).

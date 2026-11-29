@@ -18,5 +18,6 @@ vkd3d patch; the build downloads them (see `Dockerfile`).
 | libvorbis, libogg | Ogg sound | BSD-3-Clause: <https://xiph.org/licenses/bsd/> |
 | zlib | compression | zlib: [licenses/zlib-LICENSE.txt](licenses/zlib-LICENSE.txt) |
 
-Not included: anything from the game. The program code in a built `mwr.nro` is translated from your own
-`mbwr_pc.exe`, and the game's data is read from your SD card at run time.
+Not included: the game's data files. The program code in the release NROs is translated from `mbwr_pc.exe`
+(1.1.6 or 1.1.7); in a build from source it is translated from your own exe. The game's data is read from your
+SD card at run time.

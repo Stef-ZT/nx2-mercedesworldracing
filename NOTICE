@@ -9,7 +9,8 @@ recompiler keep that notice too (LICENSE-recompiler-MIT).
 
 It grants no rights in Mercedes-Benz World Racing, its program (mbwr_pc.exe), its data files, or anything
 generated from them (for example the translated sources in out/ and a built mwr.nro). Those belong to their
-owners, and none of them are in this repository.
+owners. None of the game's files are in this repository; the NROs on the Releases page contain
+program code translated from mbwr_pc.exe.
 
 Third-party code keeps its own licence: TLSF (third_party/tlsf, BSD), vkd3d (downloaded at build time and patched
 with third_party/vkd3d-1.19-mwr.patch, LGPL-2.1).
