@@ -589,6 +589,53 @@ def view_range_hook(img, shards):
     return out
 
 
+def detail_hooks(shards):
+    """World Racing's fixed detail limits (all for View distance = high), each routed through a host function so the
+    "detail" setting (host_posix.cpp, a percentage) can raise them. Found by their instructions, so every exe version:
+    - tile budget (0x4b5210 after the sort): the nearest map tiles are kept until their geometry adds up to 150,000
+      ("and edx, 0xfffe2b40; add edx, 0x249f0"; 30,000 for a small camera view) -> mwr_tile_budget()
+    - scenery objects collected per frame: 3,000 ("mov dword ptr [esp + 0x24], 0xbb8") and the sorted objects drawn:
+      2,500 ("cmp ecx, 0x9c4" / "mov ecx, 0x9c4"); the list holds 4,096 -> mwr_detail_count() (at most 4,000)
+    - cars: not drawn beyond 4,000 units (about 4 map tiles; "fcomp [4000.0]" before "fld [esp + 0x1c]") and their
+      detail levels by distance / zoom (the compares after "fdiv dword ptr [ecx + 0x30]") -> mwr_detail_dist()"""
+    hdr = ('#include "mwr_recomp.h"\nuint32_t mwr_tile_budget(uint32_t game_value);\nuint32_t mwr_detail_count(uint32_t game_value);\n'
+           'double mwr_detail_dist();\n')
+    budget = re.compile(r'(\{ uint32_t r_ = \(s\.edx\) & \(0xfffe2b40u\); LOGICF\(r_, 32\); s\.edx = \(uint32_t\)\(r_\); \}  // [0-9a-f]+ and edx, 0xfffe2b40\n'
+                        r'\s*\{ uint32_t a_ = s\.edx, b_ = 0x249f0u, r_ = a_ \+ b_; ADDF\(a_, b_, r_, 32\); )s\.edx = \(uint32_t\)\(r_\);')
+    obj3000 = re.compile(r'= \(uint32_t\)\(0xbb8u\);(  // [0-9a-f]+ mov dword ptr \[esp \+ 0x24\], 0xbb8\n)')
+    obj2500a = re.compile(r'b_ = 0x9c4u,(.*// [0-9a-f]+ cmp ecx, 0x9c4\n)')
+    obj2500b = re.compile(r's\.ecx = \(uint32_t\)\(0x9c4u\);(  // [0-9a-f]+ mov ecx, 0x9c4\n)')
+    carcull = re.compile(r'FCOM\(ST\(0\), (MF\(\(uint32_t\)\(0u \+ 0x[0-9a-f]+u\)\))\); FPOP\(\);(  // [0-9a-f]+ fcomp dword ptr \[0x[0-9a-f]+\]\n'
+                         r'(?:.*\n){3}\s*FPUSH\(MF\(\(uint32_t\)\(0u \+ s\.esp \+ 0x1cu\)\)\);  // [0-9a-f]+ fld dword ptr \[esp \+ 0x1c\]\n'
+                         r'(?=(?:.*\n){0,2}.*fdiv dword ptr \[ecx \+ 0x30\]\n))')
+    cnt = {'budget': 0, 'objects': 0, 'car range': 0, 'car detail': 0}
+    out = []
+    for src in shards:
+        n0 = sum(cnt.values())
+        src, k = budget.subn(r'\1s.edx = mwr_tile_budget((uint32_t)(r_));', src); cnt['budget'] += k
+        for pat, rep in ((obj3000, r'= (uint32_t)(mwr_detail_count(0xbb8u));\1'), (obj2500a, r'b_ = mwr_detail_count(0x9c4u),\1'),
+                         (obj2500b, r's.ecx = (uint32_t)(mwr_detail_count(0x9c4u));\1')):
+            src, k = pat.subn(rep, src); cnt['objects'] += k
+        src, k = carcull.subn(r'FCOM(ST(0), (\1 * mwr_detail_dist())); FPOP();\2', src); cnt['car range'] += k
+        if 'fdiv dword ptr [ecx + 0x30]' in src:
+            lines, left = src.split('\n'), 0
+            for i, l in enumerate(lines):
+                if l.endswith('fdiv dword ptr [ecx + 0x30]'):
+                    left = 12
+                elif left:
+                    left -= 1
+                    m = re.match(r'(\s*FCOM\(ST\(0\), )(MF\(\(uint32_t\)\(0u \+ 0x[0-9a-f]+u\)\))(\);.*// [0-9a-f]+ fcomp? dword ptr \[0x[0-9a-f]+\])$', l)
+                    if m:
+                        lines[i] = m.group(1) + '(' + m.group(2) + ' * mwr_detail_dist())' + m.group(3)
+                        cnt['car detail'] += 1
+            src = '\n'.join(lines)
+        if sum(cnt.values()) != n0:
+            src = src.replace('#include "mwr_recomp.h"\n', hdr, 1)
+        out.append(src)
+    print('detail hooks: %s' % ', '.join('%s %d' % kv for kv in cnt.items()), flush=True)
+    return out
+
+
 def entries_of(img, units, text):
     starts = sorted({int(f['address'], 16) for u in units for f in u['functions']})
     sizes = {}
@@ -656,6 +703,7 @@ def main():
     shards = rc.shards(a.shards, x87_regs=not a.no_x87_regs, iat=iat, leaf_max=a.leaf_max,
                        stack_slots=not a.no_stack_slots, callee_saved=not a.no_callee_saved, small_max=a.small_max)
     shards = view_range_hook(img, shards)
+    shards = detail_hooks(shards)
     names_out = {'recomp_%02d.cpp' % k for k in range(len(shards))}
     for old in OUT.glob('recomp_*.cpp'):
         if old.name not in names_out:

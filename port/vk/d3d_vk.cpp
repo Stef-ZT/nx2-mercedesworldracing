@@ -290,6 +290,15 @@ struct D3dVk
     // counters for the log (since the last stats call)
     uint64_t st_pipelines = 0, st_submits = 0, st_renames = 0, st_rename_kb = 0, st_gpu_copies = 0, st_waits = 0;
     uint64_t st_nooverwrite = 0, st_discards = 0;
+    uint64_t st_const_bytes = 0, st_pipe_lookups = 0, st_pushes = 0, st_pushed = 0, st_pipe_binds = 0, st_passes = 0;
+    uint64_t st_max_draws = 0, st_frame_draws0 = 0;
+    double st_submit_ms = 0;
+    // GPU time for the log: a timestamp at the start and the end of every submit, read once its fence has signalled
+    // (never waited for). Work of two submits can overlap in the timestamps: only the time after the last end counts.
+    VkQueryPool ts_pool = VK_NULL_HANDLE;
+    uint64_t ts_mask = 0, ts_last_end = 0;
+    double st_gpu_ms = 0;
+    uint64_t st_gpu_n = 0;
     double st_pipe_ms = 0, st_pipe_max_ms = 0, st_wait_ms = 0;
     VkPipelineCache pcache = VK_NULL_HANDLE;
 
@@ -321,6 +330,44 @@ struct D3dVk
     };
     std::unordered_map<SamplerKey, VkSampler, SamplerHash> samplers;
     std::string pkey;                 // pipeline key buffer, reused (no allocation per draw)
+
+    // What the last draw used, so a draw does again only what changed. Versions are bumped where the state changes:
+    // pipe_ver: anything in the pipeline key except the textures' types; tex_ver: bound textures, samplers, and any
+    // texture created or destroyed. Passes, shaders created/destroyed and command buffers reset the rest.
+    uint64_t pipe_ver = 1, tex_ver = 1;
+    struct { bool valid = false, instanced = false, alpha = false, up = false; uint64_t ver = 0; VkPrimitiveTopology topo; uint32_t dims = 0, up_stride = 0; VkPipeline pipe; } lastp;
+    struct { bool valid = false; uint64_t ver = 0; uint32_t dims = 0; } lastdims;
+    struct PushedImage { VkSampler smp; VkImageView view; };
+    struct PushedUbo { VkBuffer buf; VkDeviceSize off, range; };
+    bool push_known[B_COUNT] = {};     // binding b holds pushed_img[b] / pushed_ubo[b] in this command buffer
+    PushedImage pushed_img[B_COUNT];
+    PushedUbo pushed_ubo[6];
+    struct { bool valid = false; uint32_t vs = 0, ps = 0; uint64_t ver = 0; } lasti;   // images pushed for these
+    void forget_push() { memset(push_known, 0, sizeof push_known); lasti.valid = false; }
+    void forget_state() { forget_push(); lastp.valid = false; lastdims.valid = false; dyn_dirty = true; }
+    bool dyn_dirty = true;             // a state set_dynamic_state() reads may have changed
+    // direct-mapped in front of the hash maps, emptied when a resource is created or destroyed
+    template <class T> struct Near { uint32_t id[256]; T* p[256]; void clear() { memset(p, 0, sizeof p); } };
+    Near<Buf> near_buf{};
+    Near<Tex> near_tex{};
+    Buf* buf_of(uint32_t id)
+    {
+        uint32_t k = id & 255;
+        if (near_buf.p[k] && near_buf.id[k] == id) return near_buf.p[k];
+        auto it = bufs.find(id);
+        if (it == bufs.end()) return nullptr;
+        near_buf.id[k] = id;
+        return near_buf.p[k] = it->second.get();
+    }
+    Tex* tex_of(uint32_t id)
+    {
+        uint32_t k = id & 255;
+        if (near_tex.p[k] && near_tex.id[k] == id) return near_tex.p[k];
+        auto it = tex.find(id);
+        if (it == tex.end() || !it->second) return nullptr;
+        near_tex.id[k] = id;
+        return near_tex.p[k] = it->second.get();
+    }
     VkImage dummy_img[3]; Alloc dummy_mem[3]; VkImageView dummy_view[3];   // 2d, cube, 3d
 
     // hash maps: several lookups per draw among thousands of buffers and textures (a tree walk each was a cache miss chain)
@@ -456,6 +503,12 @@ struct D3dVk
         vsc_up_ver = psc_up_ver = 0;
         vsc_up_bytes = psc_up_bytes = 0;
         dyn.valid = false;
+        forget_state();
+        if (ts_pool)
+        {
+            vkCmdResetQueryPool(cb, ts_pool, (uint32_t)slot * 2, 2);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts_pool, (uint32_t)slot * 2);
+        }
         barrier();            // orders this frame after the earlier, possibly still running submits
     }
     void barrier()
@@ -467,13 +520,16 @@ struct D3dVk
     void submit(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal)
     {
         end_pass();
+        if (ts_pool) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool, (uint32_t)slot * 2 + 1);
         vkEndCommandBuffer(cb);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         if (wait) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &wait; si.pWaitDstStageMask = &wait_stage; }
         if (signal) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &signal; }
+        auto t0 = std::chrono::steady_clock::now();
         VkResult r = vkQueueSubmit(cfg.queue, 1, &si, fences[slot]);
+        st_submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (r != VK_SUCCESS) warn("vkQueueSubmit failed: " + std::to_string(r));
         pending[slot] = true;
         slot_serial[slot] = serial;
@@ -502,6 +558,14 @@ struct D3dVk
         }
         vkResetFences(dev, 1, &fences[i]);
         pending[i] = false;
+        uint64_t t[2];
+        if (ts_pool && vkGetQueryPoolResults(dev, ts_pool, (uint32_t)i * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        {
+            uint64_t a = t[0] & ts_mask, b = t[1] & ts_mask;
+            if (a < ts_last_end && ts_last_end <= b) a = ts_last_end;
+            if (b >= a) { st_gpu_ms += (double)(b - a) * props.limits.timestampPeriod / 1e6; ++st_gpu_n; }
+            ts_last_end = b;
+        }
         if (slot_serial[i] > completed) completed = slot_serial[i];
     }
     // resources released by the game: destroyed once no submitted frame can use them any more
@@ -592,6 +656,8 @@ struct D3dVk
     }
     void create_texture(uint32_t id, uint32_t kind, uint32_t fmt, uint32_t w, uint32_t h, uint32_t d, uint32_t levels, uint32_t usage)
     {
+        near_tex.clear();
+        ++tex_ver;
         auto old = tex.find(id);
         if (old != tex.end())
         {
@@ -709,6 +775,7 @@ struct D3dVk
     // ---- buffers -----------------------------------------------------------------------------------------------------------
     void create_buffer(uint32_t id, uint32_t size, uint32_t kind)
     {
+        near_buf.clear();
         auto old = bufs.find(id);
         if (old != bufs.end())
         {
@@ -783,7 +850,8 @@ struct D3dVk
             Alloc nm;
             if (new_buffer_memory(b.size, nb, nm))
             {
-                memcpy(nm.map, b.cpu(), b.size);
+                if (off || size < b.size) memcpy(nm.map, b.cpu(), b.size);    // (reading mapped memory can be slow)
+                else b.shadow.clear();                                       // all of it is replaced below
                 retire_buf(b);
                 b.buf = nb;
                 b.mem = nm;
@@ -813,6 +881,8 @@ struct D3dVk
     // ---- shaders ------------------------------------------------------------------------------------------------------------
     void create_shader(uint32_t id, uint32_t stage, const uint32_t* tokens, uint32_t bytes)
     {
+        ++pipe_ver;
+        lasti.valid = false;
         auto sh = std::make_unique<Shader>();
         sh->id = id; sh->stage = stage;
         sh->tokens.assign(tokens, tokens + bytes / 4);
@@ -854,11 +924,13 @@ struct D3dVk
         shaders[id] = std::move(sh);
     }
     // Bytes of float constants (c#) a d3dbc shader reads: the highest c register referenced + 1, rounded to 16 registers.
-    // Shader model 1, relative addressing, c2048+ banks or anything unexpected: all of them.
+    // Relative addressing, c2048+ banks or anything unexpected: all of them. Shader model 1 instructions do not carry
+    // their length: their parameters are the tokens with bit 31 set (a def's four values follow its register).
     static uint32_t const_bytes(const std::vector<uint32_t>& t, uint32_t max_regs)
     {
         const uint32_t full = max_regs * 16;
-        if (t.empty() || ((t[0] >> 8) & 0xff) < 2) return full;
+        if (t.empty()) return full;
+        const bool sm1 = ((t[0] >> 8) & 0xff) < 2;
         uint32_t hi = 0;
         bool any = false;
         size_t i = 1;
@@ -868,6 +940,12 @@ struct D3dVk
             if (tok == 0x0000ffffu) break;
             if (op == 0xfffe) { i += 1 + ((tok >> 16) & 0x7fff); continue; }
             uint32_t len = (tok >> 24) & 0x0f;
+            if (sm1)
+            {
+                len = 0;
+                if (op == 81) len = 5;
+                else while (i + len + 1 < t.size() && (t[i + len + 1] & 0x80000000u)) ++len;
+            }
             if (i + len >= t.size() + 1) return full;
             size_t first = i + 1, last = i + len;     // parameter tokens
             if (op == 31) first = i + 2;               // dcl: usage token, then the register
@@ -895,14 +973,16 @@ struct D3dVk
     // the bound textures' types for a ps_1_x shader: 2 bits per stage 0..5 (0 2D, 1 cube, 2 volume)
     uint32_t sm1_dims()
     {
+        if (lastdims.valid && lastdims.ver == tex_ver) return lastdims.dims;
         uint32_t d = 0;
         for (uint32_t n = 0; n < 6; ++n)
         {
-            auto it = tex.find(texs[n]);
-            if (it == tex.end() || !it->second) continue;
-            uint32_t k = it->second->kind;
-            if (k == 1 || k == 2) d |= k << (2 * n);
+            Tex* t = tex_of(texs[n]);
+            if (t && (t->kind == 1 || t->kind == 2)) d |= t->kind << (2 * n);
         }
+        lastdims.valid = true;
+        lastdims.ver = tex_ver;
+        lastdims.dims = d;
         return d;
     }
     VkShaderModule compile(Shader& sh, Shader* ps, uint32_t alpha_func = 8, uint32_t dims = 0)
@@ -1105,8 +1185,10 @@ struct D3dVk
         ri.pDepthAttachment = pass_depth ? &da : nullptr;
         ri.pStencilAttachment = pass_depth ? &da : nullptr;
         vkCmdBeginRendering(cb, &ri);
+        ++st_passes;
         pass_open = true;
         bound_pipe = VK_NULL_HANDLE;
+        forget_state();
         return true;
     }
     bool ensure_pass() { return pass_open || begin_pass(); }
@@ -1150,6 +1232,7 @@ struct D3dVk
         if (x1 <= x0 || y1 <= y0) return;
         VkClearRect r{{{x0, y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}}, 0, 1};
         vkCmdClearAttachments(cb, n, at, 1, &r);
+        forget_push();        // the driver may clear with a draw of its own
     }
 
     // ---- samplers ----------------------------------------------------------------------------------------------------------
@@ -1421,8 +1504,10 @@ struct D3dVk
         ++vsc_ver;
         vs = kFfpVs;
         ps = kFfpPs;
+        ++pipe_ver;
         draw_shaders(op, w, data, data_bytes);
         vs = ps = 0;
+        ++pipe_ver;
         memcpy(vsc, saved, sizeof saved);
         ++vsc_ver;
     }
@@ -1552,7 +1637,20 @@ struct D3dVk
         }
         if (!ensure_pass()) { streams[0] = saved0; ++skipped_other; return; }
         bool alpha_test = rs[ALPHATESTENABLE] && rs[ALPHAFUNC] != 8;
-        VkPipeline pipe = pipeline(v, p, *el, decl_key, topo, instanced, alpha_test);
+        // the same pipeline as the last draw's when nothing in its key changed
+        const uint32_t dims = p.sm1 ? sm1_dims() : 0;
+        VkPipeline pipe;
+        if (lastp.valid && lastp.ver == pipe_ver && lastp.topo == topo && lastp.up == up && lastp.up_stride == up_stride &&
+            lastp.instanced == instanced && lastp.alpha == alpha_test && lastp.dims == dims)
+            pipe = lastp.pipe;
+        else
+        {
+            pipe = pipeline(v, p, *el, decl_key, topo, instanced, alpha_test);
+            ++st_pipe_lookups;
+            lastp.valid = pipe != VK_NULL_HANDLE;
+            lastp.ver = pipe_ver; lastp.topo = topo; lastp.up = up; lastp.up_stride = up_stride;
+            lastp.instanced = instanced; lastp.alpha = alpha_test; lastp.dims = dims; lastp.pipe = pipe;
+        }
         if (!pipe) { streams[0] = saved0; ++skipped_pipe; return; }
 
         // descriptors: constants (uploaded once per change), textures
@@ -1562,12 +1660,14 @@ struct D3dVk
             vsc_up_bytes = v.cbytes;
             vsc_off = arena_put(vsc, vsc_up_bytes, 256);
             vsc_up_ver = vsc_ver;
+            st_const_bytes += vsc_up_bytes;
         }
         if (psc_up_ver != psc_ver || psc_up_bytes < p.cbytes)
         {
             psc_up_bytes = p.cbytes;
             psc_off = arena_put(psc, psc_up_bytes, 256);
             psc_up_ver = psc_ver;
+            st_const_bytes += psc_up_bytes;
         }
         // (arena_put may have submitted and reopened the pass; the pipeline stays valid)
         VkDescriptorBufferInfo bi[6] = {{arena_buf, vsc_off, vsc_up_bytes}, {arena_buf, psc_off, psc_up_bytes}, {zero_buf, 0, 256},
@@ -1580,10 +1680,15 @@ struct D3dVk
             if ((b == B_VS_INT && !v.uses_int) || (b == B_PS_INT && !p.uses_int) || (b == B_VS_BOOL && !v.uses_bool) ||
                 (b == B_PS_BOOL && !p.uses_bool))
                 continue;
+            PushedUbo& pu = pushed_ubo[b];
+            if (push_known[b] && pu.buf == bi[b].buffer && pu.off == bi[b].offset && pu.range == bi[b].range) continue;
+            pu = {bi[b].buffer, bi[b].offset, bi[b].range};
+            push_known[b] = true;
             wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, b, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi[b], nullptr};
             ++nw;
         }
-        for (int si = 0; si < 2; ++si)
+        const bool same_images = lasti.valid && lasti.vs == vs && lasti.ps == ps && lasti.ver == tex_ver;
+        for (int si = 0; si < 2 && !same_images; ++si)
         {
             Shader& sh = si ? p : v;
             for (const vkd3d_shader_descriptor_info& d : sh.descs)
@@ -1593,13 +1698,13 @@ struct D3dVk
                 if (n >= (si ? 16u : 4u)) continue;
                 uint32_t stage = si ? n : 16 + n;
                 int dim = d.resource_type == VKD3D_SHADER_RESOURCE_TEXTURE_CUBE ? 1 : d.resource_type == VKD3D_SHADER_RESOURCE_TEXTURE_3D ? 2 : 0;
-                if (si && p.sm1 && n < 6) dim = (int)((sm1_dims() >> (2 * n)) & 3);   // ps_1_x: compiled for the bound textures
+                if (si && p.sm1 && n < 6) dim = (int)((dims >> (2 * n)) & 3);   // ps_1_x: compiled for the bound textures
                 VkImageView view = dummy_view[dim];
                 bool filterable = true;
-                auto t = tex.find(texs[stage]);
-                if (t != tex.end() && t->second->image)
+                Tex* t = tex_of(texs[stage]);
+                if (t && t->image)
                 {
-                    Tex& tx = *t->second;
+                    Tex& tx = *t;
                     int tdim = tx.kind == 1 ? 1 : tx.kind == 2 ? 2 : 0;
                     bool bound_as_target = pass_depth == &tx;
                     for (uint32_t c = 0; c < pass_ncolor; ++c) bound_as_target |= pass_color[c].t == &tx;
@@ -1609,13 +1714,21 @@ struct D3dVk
                         filterable = tx.filterable && !tx.is_depth;
                     }
                 }
-                ii[ni] = {sampler(stage, filterable), view, VK_IMAGE_LAYOUT_GENERAL};
-                wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, (si ? B_PS_TEX : B_VS_TEX) + n, 0, 1,
+                const uint32_t bind = (si ? B_PS_TEX : B_VS_TEX) + n;
+                VkSampler smp = sampler(stage, filterable);
+                if (push_known[bind] && pushed_img[bind].smp == smp && pushed_img[bind].view == view) continue;
+                pushed_img[bind] = {smp, view};
+                push_known[bind] = true;
+                ii[ni] = {smp, view, VK_IMAGE_LAYOUT_GENERAL};
+                wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, bind, 0, 1,
                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[ni], nullptr, nullptr};
                 ++nw;
                 ++ni;
             }
         }
+        // (pushed here, even if the draw is then dropped, so the record above stays true)
+        if (nw) { push_descriptors(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, nw, wr); ++st_pushes; st_pushed += nw; }
+        lasti.valid = true; lasti.vs = vs; lasti.ps = ps; lasti.ver = tex_ver;
         // vertex buffers
         VkBuffer vbs[17];
         VkDeviceSize vbo[17];
@@ -1628,10 +1741,10 @@ struct D3dVk
             if (st.id == 0xffffffffu) { vbs[e.stream] = arena_buf; vbo[e.stream] = up_vb; }
             else
             {
-                auto b = bufs.find(st.id);
-                if (b == bufs.end()) { ok = false; break; }
-                b->second->used_serial = serial;
-                vbs[e.stream] = b->second->buf;
+                Buf* b = buf_of(st.id);
+                if (!b) { ok = false; break; }
+                b->used_serial = serial;
+                vbs[e.stream] = b->buf;
                 vbo[e.stream] = st.offset;
             }
             if (e.stream < first) first = e.stream;
@@ -1641,9 +1754,9 @@ struct D3dVk
         if (pipe != bound_pipe)
         {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            ++st_pipe_binds;
             bound_pipe = pipe;
         }
-        push_descriptors(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, nw, wr);
         if (first <= last)
             for (uint32_t s = first; s <= last; ++s)
             {
@@ -1652,7 +1765,7 @@ struct D3dVk
                 if (used) bind_vb(s, vbs[s], vbo[s]);
             }
         bind_vb(16, zero_buf, 0);
-        set_dynamic_state();
+        if (dyn_dirty || !dyn.valid) { set_dynamic_state(); dyn_dirty = false; }
         ++draws;
         if (fan)
         {
@@ -1666,10 +1779,10 @@ struct D3dVk
         }
         else if (indexed)
         {
-            auto b = bufs.find(indices);
-            if (b == bufs.end()) { streams[0] = saved0; return; }
-            b->second->used_serial = serial;
-            bind_ib(b->second->buf, 0, b->second->kind == 2 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+            Buf* b = buf_of(indices);
+            if (!b) { streams[0] = saved0; return; }
+            b->used_serial = serial;
+            bind_ib(b->buf, 0, b->kind == 2 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
             vkCmdDrawIndexed(cb, count, instances, start, base_vertex, 0);
         }
         else vkCmdDraw(cb, count, instances, start, 0);
@@ -1851,6 +1964,8 @@ struct D3dVk
             cfg.present(cb, D3dVkImage{bb->second->image, bb->second->vk, bb->second->w, bb->second->h}, frame, &wait, &wait_stage, &signal);
         submit(wait, wait_stage, signal);
         ++frames;
+        if (draws - st_frame_draws0 > st_max_draws) st_max_draws = draws - st_frame_draws0;
+        st_frame_draws0 = draws;
         if (cfg.after_present) cfg.after_present(frame);
     }
 
@@ -1860,6 +1975,7 @@ struct D3dVk
         if (bb != tex.end() && bb->second->w == w && bb->second->h == h) return;
         create_texture(1, 3, 22, w, h, 1, 1, 1);
         viewport[0] = viewport[1] = 0; viewport[2] = (float)w; viewport[3] = (float)h; viewport[4] = 0; viewport[5] = 1;
+        dyn_dirty = true;
     }
 
     bool init(const D3dVkConfig& c)
@@ -1956,6 +2072,18 @@ struct D3dVk
         plci.pSetLayouts = &set_layout;
         vkCreatePipelineLayout(dev, &plci, nullptr, &pipe_layout);
 
+        {
+            uint32_t qn = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(c.phys, &qn, nullptr);
+            std::vector<VkQueueFamilyProperties> qf(qn);
+            vkGetPhysicalDeviceQueueFamilyProperties(c.phys, &qn, qf.data());
+            uint32_t bits = c.queue_family < qn ? qf[c.queue_family].timestampValidBits : 0;
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = kSlots * 2;
+            ts_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
+            if (bits && vkCreateQueryPool(dev, &qi, nullptr, &ts_pool) != VK_SUCCESS) ts_pool = VK_NULL_HANDLE;
+        }
         begin_cb();
         // dummy textures (opaque black), for samplers with nothing (or the wrong kind) bound
         for (int k = 0; k < 3; ++k)
@@ -1991,6 +2119,11 @@ struct D3dVk
         case OP_DESTROY:
         {
             if (!need(1)) break;
+            near_tex.clear();
+            near_buf.clear();
+            ++tex_ver;
+            ++pipe_ver;
+            lasti.valid = false;
             auto t = tex.find(w[0]);
             if (t != tex.end() && w[0] != 1)
             {
@@ -2027,12 +2160,13 @@ struct D3dVk
                 d->el.push_back({stream, offset, e[4], e[6], e[7]});
             }
             decls[w[0]] = std::move(d);
+            ++pipe_ver;
             break;
         }
-        case OP_RENDER_STATE: if (need(2) && w[0] < 256) rs[w[0]] = w[1]; break;
-        case OP_SAMPLER_STATE: if (need(3) && w[0] < 20 && w[1] < 14) ss[w[0]][w[1]] = w[2]; break;
-        case OP_SET_TEXTURE: if (need(2) && w[0] < 20) texs[w[0]] = w[1]; break;
-        case OP_SET_SHADER: if (need(2)) { if (w[0]) ps = w[1]; else vs = w[1]; } break;
+        case OP_RENDER_STATE: if (need(2) && w[0] < 256 && rs[w[0]] != w[1]) { rs[w[0]] = w[1]; ++pipe_ver; dyn_dirty = true; } break;
+        case OP_SAMPLER_STATE: if (need(3) && w[0] < 20 && w[1] < 14 && ss[w[0]][w[1]] != w[2]) { ss[w[0]][w[1]] = w[2]; ++tex_ver; } break;
+        case OP_SET_TEXTURE: if (need(2) && w[0] < 20 && texs[w[0]] != w[1]) { texs[w[0]] = w[1]; ++tex_ver; } break;
+        case OP_SET_SHADER: if (need(2)) { uint32_t& sh = w[0] ? ps : vs; if (sh != w[1]) { sh = w[1]; ++pipe_ver; } } break;
         case OP_SHADER_CONST:
         {
             if (!need(3)) break;
@@ -2041,15 +2175,16 @@ struct D3dVk
             if (start >= max) break;
             if (start + count > max) count = max - start;
             if (12 + count * 16 > bytes) count = (bytes - 12) / 16;
+            if (!memcmp(arr + start * 4, p + 12, count * 16)) break;      // the values already there
             memcpy(arr + start * 4, p + 12, count * 16);
             if (w[0]) ++psc_ver; else ++vsc_ver;
             break;
         }
-        case OP_SET_STREAM: if (need(4) && w[0] < 16) { streams[w[0]].id = w[1]; streams[w[0]].offset = w[2]; streams[w[0]].stride = w[3]; } break;
-        case OP_STREAM_FREQ: if (need(2) && w[0] < 16) streams[w[0]].freq = w[1]; break;
+        case OP_SET_STREAM: if (need(4) && w[0] < 16) { if (streams[w[0]].stride != w[3]) ++pipe_ver; streams[w[0]].id = w[1]; streams[w[0]].offset = w[2]; streams[w[0]].stride = w[3]; } break;
+        case OP_STREAM_FREQ: if (need(2) && w[0] < 16) { streams[w[0]].freq = w[1]; ++pipe_ver; } break;
         case OP_SET_INDICES: if (need(1)) indices = w[0]; break;
-        case OP_SET_DECL: if (need(1)) decl = w[0]; break;
-        case OP_SET_FVF: if (need(1)) { fvf = w[0]; decl = 0; } break;
+        case OP_SET_DECL: if (need(1) && decl != w[0]) { decl = w[0]; ++pipe_ver; } break;
+        case OP_SET_FVF: if (need(1) && (fvf != w[0] || decl)) { fvf = w[0]; decl = 0; ++pipe_ver; } break;
         case OP_SET_TARGET:
         {
             if (!need(4) || w[0] >= 4) break;
@@ -2073,6 +2208,7 @@ struct D3dVk
                     viewport[2] = (float)(t->second->w >> nt.level ? t->second->w >> nt.level : 1);
                     viewport[3] = (float)(t->second->h >> nt.level ? t->second->h >> nt.level : 1);
                     viewport[4] = 0; viewport[5] = 1;
+                    dyn_dirty = true;
                 }
             }
             break;
@@ -2080,9 +2216,9 @@ struct D3dVk
         case OP_SET_DEPTH: if (need(1) && depth != w[0]) { end_pass(); depth = w[0]; } break;
         case OP_VIEWPORT:
             if (need(6)) { viewport[0] = (float)w[0]; viewport[1] = (float)w[1]; viewport[2] = (float)w[2]; viewport[3] = (float)w[3];
-                           viewport[4] = fbits(w[4]); viewport[5] = fbits(w[5]); }
+                           viewport[4] = fbits(w[4]); viewport[5] = fbits(w[5]); dyn_dirty = true; }
             break;
-        case OP_SCISSOR: if (need(4)) for (int i = 0; i < 4; ++i) scissor[i] = (int32_t)w[i]; break;
+        case OP_SCISSOR: if (need(4)) { for (int i = 0; i < 4; ++i) scissor[i] = (int32_t)w[i]; dyn_dirty = true; } break;
         case OP_CLEAR: if (need(4)) clear(w[0], w[1], fbits(w[2]), w[3]); break;
         case OP_DRAW: case OP_DRAW_INDEXED: if (need(op == OP_DRAW ? 3 : 6)) draw(op, w, nullptr, 0); break;
         case OP_DRAW_UP: if (need(4)) draw(op, w, p + 16, bytes - 16); break;
@@ -2138,13 +2274,21 @@ void d3dvk_stats(D3dVk* r, char* out, size_t n)
 {
     snprintf(out, n, "frames %llu, draws %llu, skipped: no shader %llu, shader failed %llu, pipeline failed %llu, other %llu; "
              "%zu shaders, %zu pipelines, %zu textures, %zu buffers; since last: %llu new pipelines (%.0f ms, worst %.1f ms), "
-             "%llu submits, %llu GPU waits (%.0f ms), %llu buffer renames (%llu KB), %llu in-frame buffer copies, %llu no-overwrite writes, %llu discards",
+             "%llu submits, %llu GPU waits (%.0f ms), %llu buffer renames (%llu KB), %llu in-frame buffer copies, %llu no-overwrite writes, %llu discards; "
+             "most draws in a frame %llu, %llu passes, %llu pipeline lookups, %llu pipeline binds, %llu pushes (%llu descriptors), "
+             "constants %llu KB, queue submit %.0f ms, GPU busy %.0f ms (%llu submits)",
              (unsigned long long)r->frames, (unsigned long long)r->draws, (unsigned long long)r->skipped_noshader,
              (unsigned long long)r->skipped_shader, (unsigned long long)r->skipped_pipe, (unsigned long long)r->skipped_other,
              r->shaders.size(), r->pipelines.size(), r->tex.size(), r->bufs.size(), (unsigned long long)r->st_pipelines,
              r->st_pipe_ms, r->st_pipe_max_ms, (unsigned long long)r->st_submits, (unsigned long long)r->st_waits, r->st_wait_ms,
              (unsigned long long)r->st_renames, (unsigned long long)r->st_rename_kb, (unsigned long long)r->st_gpu_copies,
-             (unsigned long long)r->st_nooverwrite, (unsigned long long)r->st_discards);
+             (unsigned long long)r->st_nooverwrite, (unsigned long long)r->st_discards, (unsigned long long)r->st_max_draws,
+             (unsigned long long)r->st_passes, (unsigned long long)r->st_pipe_lookups, (unsigned long long)r->st_pipe_binds,
+             (unsigned long long)r->st_pushes, (unsigned long long)r->st_pushed, (unsigned long long)(r->st_const_bytes >> 10),
+             r->st_submit_ms, r->st_gpu_ms, (unsigned long long)r->st_gpu_n);
+    r->st_max_draws = r->st_passes = r->st_pipe_lookups = r->st_pipe_binds = r->st_pushes = r->st_pushed = r->st_const_bytes = 0;
+    r->st_submit_ms = r->st_gpu_ms = 0;
+    r->st_gpu_n = 0;
     r->st_pipelines = r->st_submits = r->st_renames = r->st_rename_kb = r->st_gpu_copies = r->st_waits = 0;
     r->st_nooverwrite = r->st_discards = 0;
     r->st_pipe_ms = r->st_pipe_max_ms = r->st_wait_ms = 0;

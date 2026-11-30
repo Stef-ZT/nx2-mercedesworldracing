@@ -54,7 +54,7 @@ uint32_t kWidth = 1920, kHeight = 1080;           // the game's back buffer (Con
 void logl(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void logl(const char* fmt, ...)
 {
-    char b[512];
+    char b[2048];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(b, sizeof b, fmt, ap);
@@ -206,6 +206,8 @@ void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageL
     vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
+uint64_t g_acquire_ticks, g_queue_present_ticks;     // for the log (renderer thread only)
+
 // at the game's Present: the back buffer onto the next swap chain image
 void present_hook(VkCommandBuffer cb, const D3dVkImage& bb, uint32_t, VkSemaphore* wait, VkPipelineStageFlags* wait_stage,
                   VkSemaphore* signal)
@@ -213,7 +215,9 @@ void present_hook(VkCommandBuffer cb, const D3dVkImage& bb, uint32_t, VkSemaphor
     g_vk.have_image = false;
     if (g_exiting) return;
     VkSemaphore acq = g_vk.acquired[g_vk.slot];
+    uint64_t t0 = armGetSystemTick();
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, acq, VK_NULL_HANDLE, &g_vk.image);
+    g_acquire_ticks += armGetSystemTick() - t0;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
     {
         static int warned;
@@ -245,15 +249,23 @@ volatile uint64_t g_renderer_idle_ticks;
 extern "C" uint64_t* mwr_present_stats();
 void perf_split(double window_ms)
 {
-    static uint64_t last_idle, last_ahead, last_ring;
+    static uint64_t last_idle, last_ahead, last_ring, last_cap, last_presents;
     uint64_t* ps = mwr_present_stats();
     uint64_t idle = g_renderer_idle_ticks, ahead = ps[2], ring = ps[3];
     double idle_ms = armTicksToNs(idle - last_idle) / 1e6, ahead_ms = (ahead - last_ahead) / 1e3, ring_ms = (ring - last_ring) / 1e3;
-    last_idle = idle; last_ahead = ahead; last_ring = ring;
+    uint64_t cap = ps[4], presents = ps[0];
+    double cap_ms = (cap - last_cap) / 1e3;
+    uint64_t np = presents - last_presents;
+    last_idle = idle; last_ahead = ahead; last_ring = ring; last_cap = cap; last_presents = presents;
     if (window_ms <= 0) return;
     logl("[perf] renderer thread idle (waits for the game) %.0f%%; game thread waits for the renderer %.0f%% "
          "(frame ahead %.0f%%, command ring full %.0f%%)\n", 100 * idle_ms / window_ms,
          100 * (ahead_ms + ring_ms) / window_ms, 100 * ahead_ms / window_ms, 100 * ring_ms / window_ms);
+    logl("[perf] game thread: %.1f ms of its own work per frame, %.0f%% waiting at the 60 fps cap\n",
+         np ? (window_ms - ahead_ms - ring_ms - cap_ms) / (double)np : 0.0, 100 * cap_ms / window_ms);
+    logl("[perf] renderer thread waits for the screen: acquire %.0f%%, present %.0f%%\n",
+         100 * (armTicksToNs(g_acquire_ticks) / 1e6) / window_ms, 100 * (armTicksToNs(g_queue_present_ticks) / 1e6) / window_ms);
+    g_acquire_ticks = g_queue_present_ticks = 0;
 }
 
 void frame_times()
@@ -339,14 +351,16 @@ void after_present(uint32_t frame)
         pi.swapchainCount = 1;
         pi.pSwapchains = &g_vk.swapchain;
         pi.pImageIndices = &g_vk.image;
+        uint64_t t0 = armGetSystemTick();
         VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
+        g_queue_present_ticks += armGetSystemTick() - t0;
         static int warned;
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && warned++ < 5) logl("[switch] vkQueuePresentKHR: %d\n", (int)r);
     }
     frame_times();
     if (frame == 1 || frame % 600 == 0)
     {
-        char st[700];
+        char st[1600];
         d3dvk_stats(g_vk.renderer, st, sizeof st);
         logl("[switch] frame %u: %s; guest heap %llu MB\n", frame, st, (unsigned long long)(gmem_in_use() >> 20));
         save_pipeline_cache();
@@ -453,7 +467,14 @@ void audio_start()
 }
 
 // ---- pad -> XInput ---------------------------------------------------------------------------------------------------
-PadState g_pad;
+// Two players (split screen). The controllers in use count in this order: the Joy-Cons on the console (handheld), then
+// controller 1, then controller 2. The first one is player 1, the second player 2, so a second controller works whether
+// player 1 plays handheld or with controller 1. Controllers can be changed at any time in the HOME menu (Controllers);
+// each one is read every frame. A single Joy-Con held sideways (SL/SR on top) works too: SR gas, SL brake, the stick
+// steers, its four buttons by position (right = A, bottom = B, top = X, left = Y), its + or - = + (pause/menu), the stick
+// pressed in = - (reset the car).
+const HidNpadIdType kPadIds[3] = {HidNpadIdType_Handheld, HidNpadIdType_No1, HidNpadIdType_No2};
+PadState g_pads[3];
 // Text entry (profile name, licence plate text): the PC game reads it from the keyboard. With the field's line
 // highlighted (not opened), both sticks pressed together (L3 + R3) open the Switch's keyboard; the text then reaches
 // the game as key presses: Return opens the field, Backspace clears it, the letters (Shift for capitals), Return
@@ -478,20 +499,32 @@ void open_keyboard()
     }).detach();
 }
 
-void poll_pad()
+// one controller -> XInput-style words (buttons by label: World Racing's menus confirm with pad button 0 = A)
+uint32_t pad_buttons(PadState& p, u64 k, uint32_t* left, uint32_t* right)
 {
-    padUpdate(&g_pad);
-    u64 k = padGetButtons(&g_pad);
-    {
-        static bool combo;
-        bool now = (k & HidNpadButton_StickL) && (k & HidNpadButton_StickR);
-        if (now && !combo) open_keyboard();
-        combo = now;
-        if (now) k &= ~(u64)(HidNpadButton_StickL | HidNpadButton_StickR);   // the game does not see the combo
-    }
-    // by label (World Racing's menus: pad button 0 confirms, 1 goes back, so Switch A confirms and B goes back as on
-    // the Switch): A = XInput A, B = B, X = X, Y = Y
+    auto clamp16 = [](s32 v) { return (uint32_t)(uint16_t)(int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v); };
+    u32 style = padGetStyleSet(&p);
+    bool full = style & (HidNpadStyleTag_NpadFullKey | HidNpadStyleTag_NpadHandheld | HidNpadStyleTag_NpadJoyDual);
     uint32_t b = 0;
+    if (!full && (style & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)))
+    {
+        // single Joy-Con, sideways (the system turns the stick with the hold type; the buttons come as printed)
+        bool lj = style & HidNpadStyleTag_NpadJoyLeft;
+        u64 a = lj ? HidNpadButton_Down : HidNpadButton_X, bb = lj ? HidNpadButton_Left : HidNpadButton_A;
+        u64 x = lj ? HidNpadButton_Right : HidNpadButton_Y, y = lj ? HidNpadButton_Up : HidNpadButton_B;
+        if (k & a) b |= 0x1000;
+        if (k & bb) b |= 0x2000;
+        if (k & x) b |= 0x4000;
+        if (k & y) b |= 0x8000;
+        if (k & (HidNpadButton_Plus | HidNpadButton_Minus)) b |= 0x0010;
+        if (k & (HidNpadButton_StickL | HidNpadButton_StickR)) b |= 0x0020;
+        if (k & HidNpadButton_AnySL) b |= 0xffu << 16;
+        if (k & HidNpadButton_AnySR) b |= 0xffu << 24;
+        HidAnalogStickState s = padGetStickPos(&p, lj ? 0 : 1);
+        *left = clamp16(s.x) | (clamp16(s.y) << 16);
+        *right = 0;
+        return b;
+    }
     if (k & HidNpadButton_Up) b |= 0x0001;
     if (k & HidNpadButton_Down) b |= 0x0002;
     if (k & HidNpadButton_Left) b |= 0x0004;
@@ -508,9 +541,41 @@ void poll_pad()
     if (k & HidNpadButton_Y) b |= 0x8000;
     if (k & HidNpadButton_ZL) b |= 0xffu << 16;       // left trigger
     if (k & HidNpadButton_ZR) b |= 0xffu << 24;       // right trigger
-    HidAnalogStickState l = padGetStickPos(&g_pad, 0), r = padGetStickPos(&g_pad, 1);
-    auto clamp16 = [](s32 v) { return (uint32_t)(uint16_t)(int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v); };
-    mwr_gamepad(padIsConnected(&g_pad) ? 1 : 0, b, clamp16(l.x) | (clamp16(l.y) << 16), clamp16(r.x) | (clamp16(r.y) << 16));
+    HidAnalogStickState l = padGetStickPos(&p, 0), r = padGetStickPos(&p, 1);
+    *left = clamp16(l.x) | (clamp16(l.y) << 16);
+    *right = clamp16(r.x) | (clamp16(r.y) << 16);
+    return b;
+}
+
+void poll_pad()
+{
+    int player = 0;
+    static int last_ids[2] = {-1, -1};
+    int ids[2] = {-1, -1};
+    for (int i = 0; i < 3 && player < 2; ++i)
+    {
+        PadState& p = g_pads[i];
+        padUpdate(&p);
+        if (!padIsConnected(&p)) continue;
+        u64 k = padGetButtons(&p);
+        {
+            static bool combo[3];
+            bool now = (k & HidNpadButton_StickL) && (k & HidNpadButton_StickR);
+            if (now && !combo[i]) open_keyboard();
+            combo[i] = now;
+            if (now) k &= ~(u64)(HidNpadButton_StickL | HidNpadButton_StickR);   // the game does not see the combo
+        }
+        uint32_t left = 0, right = 0, b = pad_buttons(p, k, &left, &right);
+        mwr_gamepad_n(player, 1, b, left, right);
+        ids[player++] = i;
+    }
+    for (; player < 2; ++player) mwr_gamepad_n(player, 0, 0, 0, 0);
+    if (ids[0] != last_ids[0] || ids[1] != last_ids[1])
+    {
+        static const char* const kName[3] = {"handheld", "controller 1", "controller 2"};
+        logl("[switch] player 1: %s, player 2: %s\n", ids[0] < 0 ? "-" : kName[ids[0]], ids[1] < 0 ? "-" : kName[ids[1]]);
+        last_ids[0] = ids[0]; last_ids[1] = ids[1];
+    }
 }
 } // namespace
 
@@ -598,8 +663,8 @@ void read_settings()
     const char* path = "sdmc:/switch/mwr/mwr_settings.ini";
     int resolution = 1080;
     float hud = 2.0f;
-    bool have_hud = false, have_vr = false;
-    int view_range = 30;
+    bool have_hud = false, have_vr = false, have_detail = false;
+    int view_range = 30, detail = 200;
     if (FILE* f = fopen(path, "r"))
     {
         char line[256];
@@ -608,6 +673,7 @@ void read_settings()
             sscanf(line, " resolution = %d", &resolution);
             if (sscanf(line, " hud_scale = %f", &hud) == 1) have_hud = true;
             if (sscanf(line, " view_range = %d", &view_range) == 1) have_vr = true;
+            if (sscanf(line, " detail = %d", &detail) == 1) have_detail = true;
         }
         fclose(f);
         if (!have_hud)
@@ -625,6 +691,14 @@ void read_settings()
                       "view_range=30\n", a);
                 fclose(a);
             }
+        if (!have_detail)
+            if (FILE* a = fopen(path, "a"))
+            {
+                fputs("# detail: the game's limits for scenery objects and other cars, in percent: 100 = as on a PC, 200 = double (default),\n"
+                      "# up to 300 (less pop-in of scenery and cars, more GPU work)\n"
+                      "detail=200\n", a);
+                fclose(a);
+            }
     }
     else if (FILE* f = fopen(path, "w"))
     {
@@ -635,7 +709,10 @@ void read_settings()
               "hud_scale=2\n"
               "# view_range: how far the game draws with View distance = high in its options, in map tiles: 15 = as on a PC, 30 = double (default),\n"
               "# up to 30 (more scenery in the distance, more GPU work)\n"
-              "view_range=30\n", f);
+              "view_range=30\n"
+              "# detail: the game's limits for scenery objects and other cars, in percent: 100 = as on a PC, 200 = double (default),\n"
+              "# up to 300 (less pop-in of scenery and cars, more GPU work)\n"
+              "detail=200\n", f);
         fclose(f);
     }
     if (!(hud >= 1.0f && hud <= 3.0f)) hud = 2.0f;
@@ -643,17 +720,23 @@ void read_settings()
     snprintf(hs, sizeof hs, "%.2f", hud);
     setenv("MWR_HUD_SCALE", hs, 1);
     if (view_range < 15) view_range = 15;
-    if (view_range > 30) view_range = 30;
+    if (view_range > 30) view_range = 30;          // 40 overfills the game's tile list in single-player races (world vanishes)
     char vr[16];
     snprintf(vr, sizeof vr, "%d", view_range);
     setenv("MWR_VIEW_RANGE", vr, 1);
+    if (detail < 100) detail = 100;
+    if (detail > 300) detail = 300;
+    char dt[16];
+    snprintf(dt, sizeof dt, "%d", detail);
+    setenv("MWR_DETAIL", dt, 1);
     if (resolution == 720) { kWidth = 1280; kHeight = 720; }
     else { kWidth = 1920; kHeight = 1080; resolution = 1080; }
     char res[32];
     snprintf(res, sizeof res, "%ux%u", kWidth, kHeight);
     setenv("MWR_RES", res, 1);
+    setenv("MWR_PAD_ALWAYS", "1", 1);                  // both controllers are offered to the game from the start (player 2 may connect later)
     pal_user_set_screen((int)kWidth, (int)kHeight);    // GetSystemMetrics: the desktop the window sits on
-    logl("[switch] settings: resolution %ux%u, 16:9, HUD scale %s, view range %d (high)\n", kWidth, kHeight, hs, view_range);
+    logl("[switch] settings: resolution %ux%u, 16:9, HUD scale %s, view range %d (high), detail %d%%\n", kWidth, kHeight, hs, view_range, detail);
 }
 
 void host_platform_start()
@@ -668,8 +751,9 @@ void host_platform_start()
     logl("[switch] World Racing recompiled, Switch 2 build %s %s; applet type %d\n", __DATE__, __TIME__, (int)appletGetAppletType());
     if (appletGetAppletType() != AppletType_Application)
         logl("[switch] not started as an application: launch it with title takeover (hold R on a game)\n");
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    padInitializeDefault(&g_pad);
+    padConfigureInput(2, HidNpadStyleSet_NpadStandard);       // two players: handheld or controller 1, and controller 2
+    hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);      // a single Joy-Con is held sideways
+    for (int i = 0; i < 3; ++i) padInitialize(&g_pads[i], kPadIds[i]);
     audio_start();
     if (!vk_init()) { logl("[switch] no Vulkan: nothing can be shown\n"); host_platform_exit(4); }
     D3dVkConfig cfg{};

@@ -15,9 +15,9 @@ endif
 TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libounce/switch2_rules
 
-APP_TITLE	:=	World Racing (recompiled)
+APP_TITLE	:=	World Racing
 APP_AUTHOR	:=	Stef-ZT
-APP_VERSION	:=	0.1.0
+APP_VERSION	:=	0.2.0
 TARGET		:=	mwr
 
 REPO	:=	$(abspath $(TOPDIR)/../../..)

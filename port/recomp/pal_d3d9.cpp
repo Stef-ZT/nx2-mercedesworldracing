@@ -16,11 +16,13 @@ void mwr_trace_imports_now(int64_t n);   // mwr_recomp_rt.cpp
 
 
 #include "../../out/recomp/d3d9_caps.inc"
+#include <atomic>
+std::atomic<uint32_t> g_frames_presented{0};   // test scripts: delays in frames (pal_input_script)
 
 uint32_t g_device_obj;          // the game's device (one per game)
 // frame pacing: frames, microseconds between Presents, microseconds of that spent
 // waiting for the renderer. Frame time minus wait is the game thread's own work per frame.
-volatile uint64_t g_present_stats[4];   // presents, us between them, us waiting for the renderer (frame ahead), us waiting for ring space
+volatile uint64_t g_present_stats[5];   // presents, us between them, us waiting for the renderer (frame ahead), for ring space, for the 60 fps cap
 extern "C" uint64_t* mwr_present_stats() { return (uint64_t*)g_present_stats; }
 
 namespace {
@@ -670,18 +672,28 @@ void dv_Present(MwrCpu& s)
                 if (next - now > std::chrono::microseconds(1500))
                     std::this_thread::sleep_until(next - std::chrono::microseconds(1000));
                 while (clk::now() < next) std::this_thread::yield();
+                g_present_stats[4] += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - now).count();
             }
         }
     }
-    if (d->frame == 1 || d->frame % 600 == 0)
+    g_frames_presented.store(d->frame);
+    static const int log_every = getenv("MWR_LOG_EVERY") ? atoi(getenv("MWR_LOG_EVERY")) : 600;
+    if (d->frame == 1 || d->frame % log_every == 0)
     {
         char buf[96];
         snprintf(buf, sizeof buf, "[d3d9] frame %u presented%c", d->frame, 10);
         mwr_host_log(buf);
-        if (const char* c = getenv("MWR_LOG_CELLS"))       // test: a guest counter (World Racing 1.1.6: 0x61027c tiles)
-        {
-            snprintf(buf, sizeof buf, "[d3d9] counter %s = %u%c", c, M32((uint32_t)strtoul(c, nullptr, 16)), 10);
-            mwr_host_log(buf);
+        if (const char* c = getenv("MWR_LOG_CELLS"))       // test: guest words, comma-separated hex addresses
+        {                                                  // (World Racing 1.1.6: 0x61027c tiles)
+            for (const char* q = c; *q;)
+            {
+                char* e = nullptr;
+                uint32_t addr = (uint32_t)strtoul(q, &e, 16);
+                snprintf(buf, sizeof buf, "[d3d9] counter %x = %u%c", addr, M32(addr), 10);
+                mwr_host_log(buf);
+                if (!e || *e != ',') break;
+                q = e + 1;
+            }
         }
     }
     RET(0, 5);
@@ -1371,6 +1383,7 @@ void p_Direct3DCreate9(MwrCpu& s)
 
 #include "pal_d3d8.inc"
 long long pal_d3d_hud_ms() { return (long long)g_hud_ms.load(); }
+uint32_t pal_d3d_frames() { return g_frames_presented.load(); }
 
 namespace {
 const PalEntry kD3d9[] = {{"Direct3DCreate9", p_Direct3DCreate9}, {"Direct3DCreate8", p_Direct3DCreate8}, {nullptr, nullptr}};

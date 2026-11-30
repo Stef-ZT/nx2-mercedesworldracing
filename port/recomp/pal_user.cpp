@@ -745,6 +745,27 @@ bool pal_gamepad_state(uint32_t* buttons, uint32_t* left, uint32_t* right)
     *buttons = g_gamepad_buttons; *left = g_gamepad_left; *right = g_gamepad_right;
     return g_gamepad_connected;
 }
+
+// pads 2.. (split screen: player 2's controller as the game's second DirectInput game pad); pad 0 = mwr_gamepad
+namespace { struct HostPad { bool connected; uint32_t buttons, left, right; }; HostPad g_more_pads[3]; }
+void mwr_gamepad_n(int pad, int connected, uint32_t buttons, uint32_t left, uint32_t right)
+{
+    if (pad == 0) { mwr_gamepad(connected, buttons, left, right); return; }
+    if (pad < 1 || pad > 3) return;
+    std::lock_guard<std::mutex> lock(g_gamepad_mutex);
+    g_more_pads[pad - 1] = {connected != 0, buttons, left, right};
+}
+bool pal_gamepad_state_n(int pad, uint32_t* buttons, uint32_t* left, uint32_t* right)
+{
+    if (pad == 0) return pal_gamepad_state(buttons, left, right);
+    *buttons = *left = *right = 0;
+    if (pad < 1 || pad > 3) return false;
+    std::lock_guard<std::mutex> lock(g_gamepad_mutex);
+    const HostPad& h = g_more_pads[pad - 1];
+    if (!h.connected) return false;
+    *buttons = h.buttons; *left = h.left; *right = h.right;
+    return true;
+}
 void pal_vorbis_enable_decoder() { g_ov_decoder = true; }
 
 void pal_user_set_screen(int w, int h) { g_screen_w = w; g_screen_h = h; }

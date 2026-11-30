@@ -852,13 +852,43 @@ int main(int argc, char** argv)
 // World Racing's view distance (tools/recomp.py view_range_hook): the game stores a radius in map tiles, 15 for
 // "high". MWR_VIEW_RANGE (mwr_settings.ini view_range on the Switch) replaces the "high" value; low and medium stay.
 // The game collects at most 961 visible tiles (its own limit), so a larger radius cannot overrun its lists.
+// the exe image's guest range (pal_input.cpp: the default pad layout is patched in the game's data)
+void mwr_image_range(uint32_t* lo, uint32_t* hi) { *lo = g_image_lo; *hi = g_image_hi; }
+
+// World Racing's detail limits (tools/recomp.py detail_hooks): with View distance = high the game keeps the nearest
+// map tiles up to a geometry budget, at most 3,000 / 2,500 scenery objects, draws other cars up to 4,000 units (about
+// 4 map tiles) and switches them to simpler models at fixed distances. In busy areas and with view range 30 that makes
+// scenery and cars pop in. MWR_DETAIL (mwr_settings.ini detail on the Switch): a percentage of the game's values,
+// 100..300 (object counts at most 4,000: the game's list holds 4,096).
+static uint32_t detail_pct()
+{
+    static const uint32_t pct = [] {
+        const char* e = getenv("MWR_DETAIL");
+        int p = e ? atoi(e) : 100;
+        if (p < 100) p = 100;
+        if (p > 300) p = 300;
+        char b[96];
+        snprintf(b, sizeof b, "[mwr] detail: %d%% of the game's limits\n", p);
+        mwr_host_log(b);
+        return (uint32_t)p;
+    }();
+    return pct;
+}
+uint32_t mwr_tile_budget(uint32_t game_value) { return (uint32_t)((uint64_t)game_value * detail_pct() / 100); }
+uint32_t mwr_detail_count(uint32_t game_value)
+{
+    uint32_t v = (uint32_t)((uint64_t)game_value * detail_pct() / 100);
+    return v > 4000 ? 4000 : v;
+}
+double mwr_detail_dist() { return detail_pct() / 100.0; }
+
 uint32_t mwr_view_range(uint32_t game_value)
 {
     static const uint32_t v = [] {
         const char* e = getenv("MWR_VIEW_RANGE");
         int r = e ? atoi(e) : 0;
         if (r < 15) return 0u;
-        if (r > 30) r = 30;
+        if (r > 30) r = 30;   // more overfills the game's list of 961 visible tiles (40: single-player race hit it): parts of the world vanish
         char b[96];
         snprintf(b, sizeof b, "[mwr] view distance: high = %d tiles (game: 15)\n", r);
         mwr_host_log(b);
@@ -866,3 +896,4 @@ uint32_t mwr_view_range(uint32_t game_value)
     }();
     return v ? v : game_value;
 }
+

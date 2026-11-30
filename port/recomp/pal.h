@@ -25,11 +25,14 @@ void pal_input_script(const char* script);                       // MWR_INPUT_SC
 void pal_input_key(int dik, bool down);                         // host input: DIK_* scan code
 void pal_input_type_text(const char* text);                     // Backspace x24, the text, Return (blocks)
 long long pal_d3d_hud_ms();                                     // steady-clock ms of the last race HUD draw
+uint32_t pal_d3d_frames();                                    // frames presented so far (test scripts)
 void pal_input_mouse(int dx, int dy, int dz, int button, bool down);   // button -1: movement only
 // host gamepad as XINPUT_STATE words: buttons = wButtons | left trigger << 16 | right trigger << 24,
 // left/right = thumb X | thumb Y << 16 (pal_user.cpp)
 void mwr_gamepad(int connected, uint32_t buttons, uint32_t left, uint32_t right);
 bool pal_gamepad_state(uint32_t* buttons, uint32_t* left, uint32_t* right);   // false: no pad
+void mwr_gamepad_n(int pad, int connected, uint32_t buttons, uint32_t left, uint32_t right);   // pad 0 = mwr_gamepad
+bool pal_gamepad_state_n(int pad, uint32_t* buttons, uint32_t* left, uint32_t* right);
 // pal_start.cpp: MWR_START=quick begins a new game outside Doc Mitchell's house with the default character
 void pal_start_quick();
 void pal_start_tick(MwrCpu& s);         // main thread, once per keyboard poll

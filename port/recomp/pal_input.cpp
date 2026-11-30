@@ -27,24 +27,28 @@ struct Device
 {
     bool mouse;
     std::deque<Event> events;      // buffered data (GetDeviceData)
-    bool pad = false;              // the virtual gamepad (DIJOYSTATE)
+    bool pad = false;              // a virtual gamepad (DIJOYSTATE)
+    int pad_index = 0;             // which host pad (0 = player 1, 1 = player 2: pal_gamepad_state_n)
     int32_t lo = 0, hi = 65535;    // axis range (DIPROP_RANGE)
 };
 std::mutex g_mx;
 uint8_t g_keys[256];               // DIK_ scan codes, 0x80 = down
 int32_t g_dx, g_dy, g_dz;          // mouse deltas since the last GetDeviceState
 uint8_t g_buttons[8];
-Device g_keyboard{false, {}}, g_mouse{true, {}}, g_pad{false, {}, true};
+Device g_keyboard{false, {}}, g_mouse{true, {}}, g_pad{false, {}, true}, g_pad2{false, {}, true, 1};
 uint32_t g_seq;
 
 Device* dev(MwrCpu& s) { return (Device*)com_host(A(0)); }
 }  // namespace
 uint32_t dik_to_vk(int dik);
+void mwr_image_range(uint32_t* lo, uint32_t* hi);
 namespace {
 
 // The pad in the menus (World Racing's front end reads window key messages, the race reads DirectInput): d-pad and left
-// stick = arrow keys (held: repeat), Switch A = Return, Switch B = Escape, + = Escape. Only messages are sent, the
-// DirectInput keyboard stays untouched, except + also holds Escape there (pause in a race).
+// stick = arrow keys (held: repeat), Switch A = Return, Switch B = Escape, X = Del and Y = Ins (the script's own X and Y
+// buttons: its X/Y pictures are the Del/Ins key pictures on the PC), + = Escape. Del removes an event from the race
+// schedule and edits the plate text, Ins edits a player's name. Only messages are sent, the DirectInput keyboard stays
+// untouched, except + also holds Escape there (pause in a race).
 void post_key(int dik, bool down)
 {
     uint32_t vk = dik_to_vk(dik);
@@ -60,11 +64,12 @@ void pad_keys()
     const int kT = 16000;
     struct K { int dik; bool on; };
     K keys[] = {{0xC8, (b & 1) || ly > kT}, {0xD0, (b & 2) || ly < -kT}, {0xCB, (b & 4) || lx < -kT}, {0xCD, (b & 8) || lx > kT},
-                {0x1C, (b & 0x1000) || (b & 0x10)}, {0x01, (b & 0x2000) != 0}};    // A / + Return, B Esc (Switch labels)
-    static bool was[6];
-    static std::chrono::steady_clock::time_point next[6];
+                {0x1C, (b & 0x1000) != 0}, {0x01, (b & 0x2000) != 0},     // A Return, B Esc (Switch labels; + is plus_key's)
+                {0xD3, (b & 0x4000) != 0}, {0xD2, (b & 0x8000) != 0}};    // X Del, Y Ins
+    static bool was[8];
+    static std::chrono::steady_clock::time_point next[8];
     auto now = std::chrono::steady_clock::now();
-    for (int i = 0; i < 6; ++i)
+    for (int i = 0; i < 8; ++i)
     {
         if (keys[i].on && !was[i]) { post_key(keys[i].dik, true); next[i] = now + std::chrono::milliseconds(400); }
         else if (keys[i].on && i < 4 && now >= next[i]) { post_key(keys[i].dik, true); next[i] = now + std::chrono::milliseconds(120); }
@@ -93,11 +98,20 @@ void d_GetCapabilities(MwrCpu& s)
 //   lX/lY left stick, lRx/lRy right stick, lZ triggers combined (centre at rest, right trigger lowers it as the
 //   Xbox 360 DirectInput driver does), slider 0 right trigger, slider 1 left trigger (rest at the minimum);
 //   buttons 0 A, 1 B, 2 X, 3 Y, 4 LB, 5 RB, 6 Back, 7 Start, 8 left stick, 9 right stick, 10 LT, 11 RT; POV d-pad
+// Menus or race: the race HUD was drawn in the last second (pal_d3d_hud_ms).
+bool in_race()
+{
+    long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return now - pal_d3d_hud_ms() < 1000;
+}
 void pad_state(Device* d, uint32_t out, uint32_t cb)
 {
     uint8_t st[80] = {};
     uint32_t b = 0, l = 0, r = 0;
-    pal_gamepad_state(&b, &l, &r);
+    pal_gamepad_state_n(d->pad_index, &b, &l, &r);
+    // Controller 1 in the menus: only as keys (pad_keys), as the game's own pad reading there would count each press
+    // twice, and the split-screen menus read player 1 (port 1) from the keyboard only. Controller 2 stays a pad.
+    if (d->pad_index == 0 && !in_race() && !getenv("MWR_PAD_KEYS_OFF")) b = l = r = 0;
     auto axis = [&](int v, bool flip) {                  // -32768..32767 -> range
         double t = (v + 32768.0) / 65535.0;
         if (flip) t = 1.0 - t;
@@ -187,6 +201,7 @@ void plus_key()
     static long long sent_ms;
     uint32_t b = 0, l = 0, r = 0;
     bool on = pal_gamepad_state(&b, &l, &r) && (b & 0x0010);
+    if (pal_gamepad_state_n(1, &b, &l, &r) && (b & 0x0010)) on = true;     // player 2's + pauses too
     long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     bool race = now - pal_d3d_hud_ms() < 1000;
     if (paused && pal_d3d_hud_ms() > sent_ms + 700) paused = false;    // the race goes on (Continue with A)
@@ -212,17 +227,20 @@ void d_GetDeviceState(MwrCpu& s)
 {
     if (!dev(s)->mouse && !dev(s)->pad) plus_key();
     if (!dev(s)->mouse) pal_start_tick(s);
-    // World Racing reads the pad itself in its menus (button 0 / Start confirm, button 1 back, d-pad and stick move):
-    // the pad's key presses (pad_keys) would count every press twice. MWR_PAD_KEYS=1 turns them back on.
-    // While a video plays the game reads only the keyboard: then the pad's A/B/+ skip it as Return/Esc.
-    static const bool pad_keys_on = getenv("MWR_PAD_KEYS") != nullptr;
-    if (!dev(s)->mouse && !dev(s)->pad && (pad_keys_on || pal_media_video_playing())) { std::lock_guard<std::mutex> lk(g_mx); pad_keys(); }
+    // Controller 1 outside races: key presses (pad_keys: A Return, B Esc, X Del, Y Ins, d-pad/stick arrows), and pad_state hides it
+    // from the game there (its own pad reading would count each press twice; the split-screen menus read player 1 from
+    // the keyboard). Videos: the game reads only the keyboard. MWR_PAD_KEYS_OFF=1: the old way (the game reads the pad).
+    static const bool pad_keys_on = getenv("MWR_PAD_KEYS") != nullptr, pad_keys_off = getenv("MWR_PAD_KEYS_OFF") != nullptr;
+    if (!dev(s)->mouse && !dev(s)->pad && (pad_keys_on || pal_media_video_playing() || (!pad_keys_off && !in_race())))
+    { std::lock_guard<std::mutex> lk(g_mx); pad_keys(); }
     if (!dev(s)->pad) { static int n[2]; if (n[dev(s)->mouse]++ == 0) mwr_host_log(dev(s)->mouse ? "[input] GetDeviceState (mouse)\n" : "[input] GetDeviceState (keyboard)\n"); }     // the main thread's input poll: a safe point for console lines
     uint32_t cb = A(1), out = A(2);
     if (dev(s)->pad)
     {
         static int n;
         if (n++ == 0) mwr_host_log("[input] the game polls the pad\n");
+        static int n2;
+        if (dev(s)->pad_index == 1 && n2++ == 0) mwr_host_log("[input] the game polls pad 2\n");
         pad_state(dev(s), out, cb);
         RET(0, 3);
     }
@@ -268,7 +286,9 @@ void d_GetDeviceState(MwrCpu& s)
 }
 void d_GetDeviceData(MwrCpu& s)
 {
-    { static int n; if (n++ == 0) mwr_host_log(dev(s)->mouse ? "[input] GetDeviceData (mouse)\n" : dev(s)->pad ? "[input] GetDeviceData (pad)\n" : "[input] GetDeviceData (keyboard)\n"); }
+    { static int n[4]; int t = dev(s)->mouse ? 0 : !dev(s)->pad ? 1 : 2 + dev(s)->pad_index;
+      if (n[t]++ == 0) { static const char* const kN[4] = {"mouse", "keyboard", "pad", "pad 2"}; char m[64];
+                         snprintf(m, sizeof m, "[input] GetDeviceData (%s)\n", kN[t]); mwr_host_log(m); } }
     uint32_t cbo = A(1), rg = A(2), pn = A(3), flags = A(4);
     std::lock_guard<std::mutex> lk(g_mx);
     Device* d = dev(s);
@@ -307,8 +327,8 @@ void i_CreateDevice(MwrCpu& s)
         {"SetCooperativeLevel", d_ok3}, {"GetDeviceInfo", d_GetDeviceInfo}, {"Poll", d_ok1}});
     uint32_t guid = A(1);
     bool mouse = M32(guid) == 0x6F1D2B60u;               // GUID_SysMouse (GUID_SysKeyboard is ...61)
-    bool pad = M32(guid) == kPadGuid;
-    M32(A(2)) = com_new(cls, pad ? &g_pad : mouse ? &g_mouse : &g_keyboard);
+    bool pad = M32(guid) == kPadGuid, pad2 = M32(guid) == kPadGuid + 1;
+    M32(A(2)) = com_new(cls, pad2 ? &g_pad2 : pad ? &g_pad : mouse ? &g_mouse : &g_keyboard);
     RET(0, 4);
 }
 // EnumDevices(this, type, callback, ref, flags): keyboard, mouse and the game pad (World Racing enumerates everything
@@ -318,15 +338,18 @@ void i_EnumDevices(MwrCpu& s)
     uint32_t type = A(1), cb = A(2), ref = A(3);
     struct Dev { uint32_t guid, devtype; const char* name; };
     // the pad first: World Racing makes the first game controller it finds the default control device of new profiles
-    static const Dev kDevs[] = {{kPadGuid, 0x0115, "Controller"}, {0x6F1D2B61u, 0x0413, "Keyboard"},
-                                {0x6F1D2B60u, 0x0112, "Mouse"}};
+    // controller 2 (player 2 in split screen) is listed with controller 1 even while it is not connected yet: the game
+    // looks for controllers only at start, and a second controller may be connected later
+    static const Dev kDevs[] = {{kPadGuid, 0x0115, "Controller"}, {kPadGuid + 1, 0x0115, "Controller 2"},
+                                {0x6F1D2B61u, 0x0413, "Keyboard"}, {0x6F1D2B60u, 0x0112, "Mouse"}};
     uint32_t inst = gmalloc(0x244);
     for (const Dev& d : kDevs)
     {
         uint32_t t = d.devtype & 0xff;
         bool want = type == 0 || type == t || (type == 4 && t >= 0x14) || (type == 3 && t == 0x13) || (type == 2 && t == 0x12);
         if (!want) continue;
-        if (d.guid == kPadGuid) { uint32_t b, l, r; if (!pal_gamepad_state(&b, &l, &r) && !getenv("MWR_PAD_ALWAYS")) continue; }
+        if (d.guid == kPadGuid || d.guid == kPadGuid + 1)
+        { uint32_t b, l, r; if (!pal_gamepad_state(&b, &l, &r) && !getenv("MWR_PAD_ALWAYS")) continue; }
         memset(gbuf(inst), 0, 0x244);
         M32(inst) = 0x244;
         M32(inst + 4) = d.guid; M32(inst + 8) = 0x11CF0000u | 0xE91E; M32(inst + 12) = 0x4544C000u; M32(inst + 16) = 0x00005453u;
@@ -342,8 +365,40 @@ void i_EnumDevices(MwrCpu& s)
 }
 void i_GetDeviceStatus(MwrCpu& s) { RET(M32(A(1)) == 0x6F1D2B60u || M32(A(1)) == 0x6F1D2B61u ? 0 : 0x80040154u, 2); }
 
+// World Racing's default layout for a game pad (new control settings of a pad, e.g. player 2 in split screen): 16
+// actions of (kind 0 button/key or 1 axis, source 0 keyboard or 1 the pad, index). The game's own table drives with
+// A/B and keeps handbrake, camera, reset and look-back on keyboard keys, which in split screen are player 1's. Here the
+// pad gets them all, on this layer's pad buttons (0 A, 1 B, 2 X, 3 Y, 4 L, 5 R, 6 -, 9 R3, 10 ZL, 11 ZR): ZR gas, ZL
+// brake, Y handbrake, X camera, R/L shift up/down, - reset, R3 look back (1.1.6 and 1.1.7: the same table).
+void patch_pad_defaults()
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    static const int16_t kGame[48] = {1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, -1, 0, 0, -1, 0, 0, 0, 0, 25, 0, 0, 56, 0, 0, 59,
+                                      0, 1, 2, 0, 1, 3, 0, 0, 19, 0, 0, 57, -1, 0, 0, -1, 0, 0, -1, 0, 0};
+    static const int16_t kNew[48] = {1, 1, 0, 1, 1, 0, 0, 1, 11, 0, 1, 10, -1, 0, 0, -1, 0, 0, 0, 0, 25, 0, 1, 3, 0, 1, 2,
+                                     0, 1, 5, 0, 1, 4, 0, 1, 6, 0, 1, 9, -1, 0, 0, -1, 0, 0, -1, 0, 0};
+    uint32_t lo = 0, hi = 0;
+    mwr_image_range(&lo, &hi);
+    if (getenv("MWR_PAD_DEFAULTS_GAME") || hi <= lo + sizeof kGame) return;
+    const uint8_t* img = (const uint8_t*)gbuf(lo);
+    size_t size = hi - lo;
+    for (size_t i = 0; i + sizeof kGame <= size; i += 2)
+        if (!memcmp(img + i, kGame, sizeof kGame))
+        {
+            memcpy(gbuf(lo + (uint32_t)i), kNew, sizeof kNew);
+            char m[96];
+            snprintf(m, sizeof m, "[input] pad default layout at %08x: ZR gas, ZL brake, Y handbrake, X camera\n", lo + (uint32_t)i);
+            mwr_host_log(m);
+            return;
+        }
+    mwr_host_log("[input] pad default layout not found (other exe version): the game's own (A gas, B brake)\n");
+}
+
 void p_DirectInput8Create(MwrCpu& s)
 {
+    patch_pad_defaults();
     static ComClass* cls = com_class("IDirectInput8A", {
         {"CreateDevice", i_CreateDevice}, {"EnumDevices", i_EnumDevices}, {"GetDeviceStatus", i_GetDeviceStatus}});
     M32(A(3)) = com_new(cls, nullptr);
@@ -369,25 +424,57 @@ void pal_input_script(const char* script)
             i = comma == std::string::npos ? sc.size() : comma + 1;
             size_t colon = step.find(':');
             if (colon == std::string::npos) continue;
-            std::this_thread::sleep_for(std::chrono::milliseconds(atoi(step.c_str())));
-            if (step[colon + 1] == 'p')                 // "p<hex>": XInput buttons (0x1000 A, 0x0002 down, ...)
             {
-                mwr_gamepad(1, (uint32_t)strtoul(step.c_str() + colon + 2, nullptr, 16), 0, 0);
+                char* unit = nullptr;
+                long n = strtol(step.c_str(), &unit, 10);
+                if (unit && *unit == 'f')               // "<n>f:...": wait n presented frames (independent of the host's speed)
+                {
+                    uint32_t until = pal_d3d_frames() + (uint32_t)n;
+                    while ((int32_t)(pal_d3d_frames() - until) < 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                else std::this_thread::sleep_for(std::chrono::milliseconds(n));
+            }
+            if (step[colon + 1] == 'p' || step[colon + 1] == 'q')   // "p<hex>": XInput buttons (0x1000 A, 0x0002 down, ...)
+            {                                                       // "q<hex>": the same on pad 2
+                int pad = step[colon + 1] == 'q';
+                mwr_gamepad_n(pad, 1, (uint32_t)strtoul(step.c_str() + colon + 2, nullptr, 16), 0, 0);
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                mwr_gamepad(1, 0, 0, 0);
+                mwr_gamepad_n(pad, 1, 0, 0, 0);
                 continue;
             }
-            if (step[colon + 1] == 'P')                 // "P<hex>/<ms>": hold XInput buttons (triggers: 0xff<<16 LT, 0xff<<24 RT)
+            if (step[colon + 1] == 'W')                 // "W<hex pad 1>/<hex pad 2>/<ms>[/<stick 1>/<stick 2>]": both pads held
             {
+                char* e = nullptr;
+                uint32_t b1 = (uint32_t)strtoul(step.c_str() + colon + 2, &e, 16), b2 = 0, l1 = 0, l2 = 0;
+                int ms = 1000;
+                if (e && *e == '/') b2 = (uint32_t)strtoul(e + 1, &e, 16);
+                if (e && *e == '/') ms = (int)strtol(e + 1, &e, 10);
+                if (e && *e == '/') l1 = (uint32_t)strtoul(e + 1, &e, 16);
+                if (e && *e == '/') l2 = (uint32_t)strtoul(e + 1, &e, 16);
+                mwr_gamepad_n(0, 1, b1, l1, 0);
+                mwr_gamepad_n(1, 1, b2, l2, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                mwr_gamepad_n(0, 1, 0, 0, 0);
+                mwr_gamepad_n(1, 1, 0, 0, 0);
+                continue;
+            }
+            if (step[colon + 1] == 'n')                 // "n": connect pad 2 (idle)
+            {
+                mwr_gamepad_n(1, 1, 0, 0, 0);
+                continue;
+            }
+            if (step[colon + 1] == 'P' || step[colon + 1] == 'Q')   // "P<hex>/<ms>": hold XInput buttons (triggers: 0xff<<16 LT, 0xff<<24 RT)
+            {                                                       // "Q...": the same on pad 2
+                int pad = step[colon + 1] == 'Q';
                 // "P<hex>/<ms>/<left stick hex>": with the left stick held too (x | y << 16, int16, y up)
                 char* e = nullptr;
                 uint32_t b = (uint32_t)strtoul(step.c_str() + colon + 2, &e, 16);
                 int ms = e && *e == '/' ? atoi(e + 1) : 1000;
                 uint32_t left = 0;
                 if (e && *e == '/') { const char* e2 = strchr(e + 1, '/'); if (e2) left = (uint32_t)strtoul(e2 + 1, nullptr, 16); }
-                mwr_gamepad(1, b, left, 0);
+                mwr_gamepad_n(pad, 1, b, left, 0);
                 std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-                mwr_gamepad(1, 0, 0, 0);
+                mwr_gamepad_n(pad, 1, 0, 0, 0);
                 continue;
             }
             if (step[colon + 1] == 'T')                 // "T<text>": as the Switch keyboard types it

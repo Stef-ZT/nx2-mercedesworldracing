@@ -508,7 +508,26 @@ std::vector<uint32_t> vs11_with_dcl(const uint32_t* f, uint32_t regs, bool* writ
         case 24: rows = 2; dp = 8; break;                                            // m3x2
         default: break;
         }
-        if (rows && np == 3)
+        if (op == 0x4Eu && np == 2)
+        {
+            // expp (2^x in partial precision: x = 2^floor(s), y = frac(s), z = 2^s, w = 1): vkd3d's SM1 reader does
+            // not take it either (World Racing: "expp r.y" / "expp r.yw" for a fraction; the shader failed, its
+            // draws were skipped, e.g. on the Alps track). Per written component: y -> frc, w -> sge s, s (1.0),
+            // x and z -> exp (2^s). The component the source reads is written last (dst and src may be one register).
+            uint32_t dst = f[i + 1], src = f[i + 2], mask = (dst >> 16) & 0xFu, sc = (src >> 16) & 3u;
+            uint32_t order[4], k = 0;
+            for (uint32_t c = 0; c < 4; ++c) if (c != sc) order[k++] = c;
+            order[3] = sc;
+            for (uint32_t c : order)
+            {
+                if (!(mask & (1u << c))) continue;
+                uint32_t dc = (dst & ~0x000F0000u) | (1u << (16 + c));
+                if (c == 1) out.insert(out.end(), {0x13u, dc, src});                    // frc
+                else if (c == 3) out.insert(out.end(), {0x0Du, dc, src, src});          // sge -> 1.0
+                else out.insert(out.end(), {0x0Eu, dc, src});                           // exp
+            }
+        }
+        else if (rows && np == 3)
         {
             uint32_t dst = f[i + 1], s0 = f[i + 2], s1 = f[i + 3], mask = (dst >> 16) & 0xFu;
             for (int k = 0; k < rows; ++k)
