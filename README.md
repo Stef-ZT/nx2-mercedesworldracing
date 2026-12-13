@@ -113,6 +113,8 @@ If something goes wrong, `sdmc:/switch/mwr/mwr.log` has the log of the last run.
   the Joy-Con is held.
 - Only the two exe versions above are tested.
 
+If you have questions or find a bug, please open an issue.
+
 ## Building from source
 
 Needs Docker. Put `mbwr_pc.exe` into `exe/` and run `./build.sh` (Linux, macOS, WSL) or double-click `build.bat`
